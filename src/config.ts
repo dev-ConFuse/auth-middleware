@@ -78,6 +78,7 @@ interface Config {
     gitlab: OAuthProviderConfig;
     bitbucket: OAuthProviderConfig;
     microsoft: OAuthProviderConfig & { tenantId?: string };
+    google: OAuthProviderConfig;
     dropbox: OAuthProviderConfig;
 }
 
@@ -200,6 +201,11 @@ export const config: Config = {
         clientSecret: process.env.MICROSOFT_CLIENT_SECRET,
         tenantId: process.env.MICROSOFT_TENANT_ID,
         redirectUri: process.env.MICROSOFT_REDIRECT_URI?.trim() || process.env.OAUTH_CALLBACK_URL?.trim(),
+    },
+    google: {
+        clientId: process.env.GOOGLE_CLIENT_ID,
+        clientSecret: process.env.GOOGLE_CLIENT_SECRET,
+        redirectUri: process.env.GOOGLE_AUTH0_REDIRECT_URI?.trim() || process.env.OAUTH_CALLBACK_URL?.trim(),
     },
     dropbox: {
         clientId: process.env.DROPBOX_CLIENT_ID,

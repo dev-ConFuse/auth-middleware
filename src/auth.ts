@@ -891,6 +891,22 @@ authRouter.get('/oauth/url', async (req: Request, res: Response) => {
                 provider: 'notion',
             });
 
+        } else if (provider === 'google-oauth2') {
+            const clientId = config.google.clientId;
+            const redirectUri = config.google.redirectUri;
+            if (!clientId || !redirectUri) {
+                res.status(400).json({ error: 'Google OAuth is not configured. Set GOOGLE_CLIENT_ID and GOOGLE_REDIRECT_URI env vars.' });
+                return;
+            }
+            const pkce = oauthStateService.generatePKCE();
+            await oauthStateService.storeState(state, {
+                provider,
+                redirectUri,
+                codeVerifier: pkce.codeVerifier,
+            });
+            const scopes = 'openid email profile';
+            const googleUrl = `https://accounts.google.com/o/oauth2/v2/auth?client_id=${clientId}&redirect_uri=${encodeURIComponent(redirectUri)}&response_type=code&scope=${encodeURIComponent(scopes)}&state=${state}&response_mode=query&prompt=select_account&code_challenge=${pkce.codeChallenge}&code_challenge_method=S256`;
+            res.json({ url: googleUrl, provider: 'google-oauth2' });
 
         } else if (provider === 'microsoft' || provider === 'onedrive') {
             const clientId = config.microsoft.clientId;
@@ -1003,7 +1019,6 @@ authRouter.post('/oauth/exchange', requireAuth, async (req: AuthenticatedRequest
             });
             
             const userData = await userRes.json();
-
 
             // Email match check removed to allow connecting accounts with different emails
 

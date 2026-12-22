@@ -15,6 +15,7 @@
         "postinstall": "prisma generate"
     },
     "dependencies": {
+        "@dabh/diagnostics": "^2.0.9",
         "@grpc/grpc-js": "^1.14.4",
         "@grpc/proto-loader": "^0.8.1",
         "@prisma/adapter-pg": "^7.8.0",

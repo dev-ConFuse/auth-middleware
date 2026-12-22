@@ -129,7 +129,7 @@ export const config: Config = {
         jwksRetryDelayMs: parseIntEnv(['AUTH0_JWKS_RETRY_DELAY_MS'], requireEnv('AUTH0_JWKS_RETRY_DELAY_MS')),
         clientId: process.env.AUTH0_CLIENT_ID,
         clientSecret: process.env.AUTH0_CLIENT_SECRET,
-        managementDomain: process.env.AUTH0_MANAGEMENT_DOMAIN || process.env.AUTH0_DOMAIN,
+        managementDomain: process.env.AUTH0_MANAGEMENT_DOMAIN,
     },
 
     // Token cache TTL
@@ -205,7 +205,7 @@ export const config: Config = {
     google: {
         clientId: process.env.GOOGLE_CLIENT_ID,
         clientSecret: process.env.GOOGLE_CLIENT_SECRET,
-        redirectUri: process.env.GOOGLE_AUTH0_REDIRECT_URI?.trim() || process.env.OAUTH_CALLBACK_URL?.trim(),
+        redirectUri: process.env.GOOGLE_REDIRECT_URI?.trim() || process.env.OAUTH_CALLBACK_URL?.trim(),
     },
     dropbox: {
         clientId: process.env.DROPBOX_CLIENT_ID,

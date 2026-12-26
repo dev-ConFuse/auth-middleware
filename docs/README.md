@@ -32,6 +32,15 @@ FalkorDB connection records.
                     └───────────────────────┘
 ```
 
+## User Data Management
+
+This service handles user authentication and user data storage for the ConFuse platform. It supports:
+
+- **Email/Password Authentication**: Primary method for user sign‑up and login. Credentials are securely hashed and stored; sessions are managed via signed JWTs.
+- **OAuth 2.0 / OpenID Connect Providers**: Integration with Auth0, GitHub, GitLab, OneDrive, Dropbox, and other identity providers. Users can authenticate via social login while the service synchronizes user profiles to the internal user model.
+- **User Profile Sync**: On successful authentication (via any method), the service fetches user details (email, name, avatar, etc.) from the identity provider and stores them in the FalkorDB user graph, ensuring consistent identity across all microservices.
+- **Permission & Session Management**: Issues short‑lived access tokens and refresh tokens, enforces role‑based access control, and provides endpoints for session validation and revocation.
+- **Data Privacy**: All user‑identifiable information is treated as sensitive; logs redact personal data, and access to user profiles is restricted to authenticated requests only.
 ## API Endpoints (verified against source)
 
 ### Authentication (`src/auth.ts`, mounted at `/auth`)

@@ -5,6 +5,7 @@ generator client {
 datasource db {
   provider = "postgresql"
 }
+accessLevel  String   @default(\"user\") @map(\"access_level\")
 
 model User {
   id                   String            @id @default(uuid()) @db.Uuid

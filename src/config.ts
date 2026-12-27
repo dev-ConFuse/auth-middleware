@@ -63,6 +63,9 @@ interface Config {
     grpcPort: number;
     internalApiKey: string;
 
+    // JWT secret for email/password session tokens
+    jwtSecret: string;
+
     // FalkorDB configuration
     falkordbHost: string;
     falkordbPort: number;
@@ -158,6 +161,9 @@ export const config: Config = {
 
     // Internal API Key
     internalApiKey: requireEnv('INTERNAL_API_KEY'),
+
+    // JWT secret for email/password session tokens
+    jwtSecret: requireEnv('JWT_SECRET'),
 
     // FalkorDB configuration (required — no hard-coded hosts/credentials)
     falkordbHost: requireEnv('FALKORDB_HOST'),

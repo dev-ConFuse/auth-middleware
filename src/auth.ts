@@ -5,15 +5,15 @@
  * Merged from: services/auth0.ts, services/oauth.ts, middleware/auth.ts, routes/auth.ts
  *
  * Module map (sections below, in file order):
- *   1. OAuth state management (OAuthStateService) — PKCE + state for the
- *      direct provider flows (GitHub, GitLab, Bitbucket, Microsoft, Dropbox, …)
- *   2. Auth0 token management — verifyAuth0Token, extractRoles,
+ *   1. OAuth state management (OAuthStateService) - PKCE + state for the
+ *      direct provider flows (GitHub, GitLab, Bitbucket, Microsoft, Dropbox, ...)
+ *   2. Auth0 token management - verifyAuth0Token, extractRoles,
  *      Auth0ManagementClient (Management API for identity sync)
- *   3. Authentication middleware — requireAuth, used by every protected route
- *   4. Auth routes (authRouter) — /login, /me, /verify, /validate,
+ *   3. Authentication middleware - requireAuth, used by every protected route
+ *   4. Auth routes (authRouter) - /login, /me, /verify, /validate,
  *      /validate-api-key, /oauth/url, /oauth/exchange, /connections*,
  *      /internal/tokens. Mounted twice in index.ts (/api/auth + legacy /auth).
- *   5. Provider token refresh — refreshTokenIfNeeded (shared with infra/grpc.ts)
+ *   5. Provider token refresh - refreshTokenIfNeeded (shared with infra/grpc.ts)
  */
 
 import { Router, type Request, type Response } from 'express';
@@ -47,7 +47,7 @@ export class OAuthStateService {
     private readonly TTL = 600; // 10 minutes
     /**
      * In-memory state store (per-process): OAuth state must be consumed by the
-     * same instance that created it — fine for single-replica deployments.
+     * same instance that created it - fine for single-replica deployments.
      */
     private readonly memoryStore = new Map<string, OAuthState>();
 
@@ -186,9 +186,8 @@ function getJWKS() {
 }
 
 /**
- * Hash a bearer token into a short cache key (djb2-xor, base36).
- * NOT cryptographic — it only keys the in-memory token cache. For credential
- * comparison use `services/secret-store.ts#safeEquals` (constant-time).
+ * Hash a bearer token into a short cache key.
+ * This is not cryptographic; it only keys the in-memory token cache.
  */
 export function hashToken(token: string): string {
     let hash = 5381;
@@ -199,14 +198,12 @@ export function hashToken(token: string): string {
 }
 
 /**
- * Verify Auth0 JWT token
+ * Verify an Auth0 JWT token.
  */
 export async function verifyAuth0Token(token: string): Promise<Auth0Claims> {
-    // Check cache first
     const tokenHash = hashToken(token);
     const cached = await tokenCache.getToken(tokenHash);
     if (cached && cached.email) {
-        // Only use cache if email was captured (Auth0 access tokens may not embed email in JWT)
         return {
             sub: cached.userId,
             email: cached.email,
@@ -215,11 +212,9 @@ export async function verifyAuth0Token(token: string): Promise<Auth0Claims> {
     }
 
     const jwks = getJWKS();
-
-    // Retry transient Auth0 outages (e.g. JWKS fetch ECONNRESET) before giving
-    // up — a flaky network must never masquerade as an invalid token.
     let claims: Auth0Claims | undefined;
     let lastError: unknown;
+
     for (let attempt = 1; attempt <= config.auth0.jwksRetries; attempt++) {
         try {
             const { payload } = await jwtVerify(token, jwks, {
@@ -251,13 +246,11 @@ export async function verifyAuth0Token(token: string): Promise<Auth0Claims> {
         throw new Error(`Invalid token: ${message}`);
     }
 
-    // Normalize payload to Auth0Claims for downstream use
     if (!claims.sub || typeof claims.sub !== 'string' || !claims.sub.trim()) {
         throw new Error('Invalid token: Auth0 token is missing a valid subject claim');
     }
+    claims.sub = claims.sub.trim();
 
-    // Cache the validated token (best-effort — a cache hiccup must not fail a
-    // token that was just verified)
     try {
         await tokenCache.setToken(tokenHash, {
             userId: claims.sub,
@@ -275,23 +268,21 @@ export async function verifyAuth0Token(token: string): Promise<Auth0Claims> {
     return claims;
 }
 
-
-/**
- * Extract roles from Auth0 claims
- */
 export function extractRoles(claims: Auth0Claims): string[] {
     const asRecord = claims as unknown as Record<string, unknown>;
-    const rolesValue = asRecord['roles'] ?? asRecord['https://confuse.dev/roles'] ?? asRecord['http://confuse.dev/roles'] ?? [];
-    return Array.isArray(rolesValue) ? (rolesValue as string[]) : [];
+    const rolesValue = asRecord['roles']
+        ?? asRecord['https://confuse.dev/roles']
+        ?? asRecord['http://confuse.dev/roles']
+        ?? [];
+    return Array.isArray(rolesValue)
+        ? rolesValue.filter((role): role is string => typeof role === 'string')
+        : [];
 }
 
-/**
- * Auth0 Management API Client
- */
 export class Auth0ManagementClient {
     private static instance: Auth0ManagementClient;
     private accessToken: string | null = null;
-    private tokenExpiresAt: number = 0;
+    private tokenExpiresAt = 0;
 
     static getInstance(): Auth0ManagementClient {
         if (!Auth0ManagementClient.instance) {
@@ -305,91 +296,70 @@ export class Auth0ManagementClient {
             return this.accessToken;
         }
 
-        try {
-            const response = await fetch(`https://${config.auth0.domain}/oauth/token`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    client_id: config.auth0.clientId,
-                    client_secret: config.auth0.clientSecret,
-                    audience: `https://${config.auth0.domain}/api/v2/`,
-                    grant_type: 'client_credentials'
-                })
-            });
+        const response = await fetch(`https://${config.auth0.domain}/oauth/token`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                client_id: config.auth0.clientId,
+                client_secret: config.auth0.clientSecret,
+                audience: `https://${config.auth0.domain}/api/v2/`,
+                grant_type: 'client_credentials',
+            }),
+        });
 
-            if (!response.ok) {
-                throw new Error('Failed to get Auth0 management token');
-            }
-
-            const data = await response.json();
-            this.accessToken = data.access_token;
-            this.tokenExpiresAt = Date.now() + (data.expires_in * 1000) - 60000; // 1min buffer
-
-            if (this.accessToken) {
-                return this.accessToken;
-            }
-            throw new Error('No access token received');
-        } catch (error) {
-            const message = error instanceof Error ? error.message : 'Unknown error';
-            throw new Error(`Auth0 management auth failed: ${message}`);
+        if (!response.ok) {
+            throw new Error('Failed to get Auth0 management token');
         }
+
+        const data = await response.json() as { access_token?: string; expires_in?: number };
+        if (typeof data.access_token !== 'string' || !data.access_token) {
+            throw new Error('No access token received');
+        }
+        this.accessToken = data.access_token;
+        this.tokenExpiresAt = Date.now() + ((data.expires_in || 0) * 1000) - 60000;
+        return this.accessToken;
     }
 
     async getUserProfile(userId: string): Promise<Record<string, unknown>> {
         const token = await this.getAccessToken();
-        
-        const response = await fetch(`https://${config.auth0.domain}/api/v2/users/${userId}`, {
-            headers: { 'Authorization': `Bearer ${token}` }
-        });
-
+        const response = await fetch(
+            `https://${config.auth0.domain}/api/v2/users/${encodeURIComponent(userId)}`,
+            { headers: { Authorization: `Bearer ${token}` } }
+        );
         if (!response.ok) {
             throw new Error(`Failed to get user profile: ${response.statusText}`);
         }
-
         return response.json();
     }
 
     async getUsersByEmail(email: string): Promise<Record<string, unknown>[]> {
         const token = await this.getAccessToken();
-        
-        const response = await fetch(`https://${config.auth0.domain}/api/v2/users-by-email?email=${encodeURIComponent(email)}`, {
-            headers: { 'Authorization': `Bearer ${token}` }
-        });
-
+        const response = await fetch(
+            `https://${config.auth0.domain}/api/v2/users-by-email?email=${encodeURIComponent(email)}`,
+            { headers: { Authorization: `Bearer ${token}` } }
+        );
         if (!response.ok) {
             throw new Error(`Failed to get users by email: ${response.statusText}`);
         }
-
         return response.json();
     }
 }
 
-
-// ============================================================================
-// AUTHENTICATION MIDDLEWARE (from middleware/auth.ts)
-// ============================================================================
-
-/**
- * Extract bearer token from Authorization header
- */
 export function extractBearerToken(req: Request): string | null {
     const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    if (!authHeader || !/^Bearer\s+/i.test(authHeader)) {
         return null;
     }
-    return authHeader.slice(7);
+    const token = authHeader.replace(/^Bearer\s+/i, '').trim();
+    return token || null;
 }
 
-/**
- * Require Auth0 Access Token authentication (OAuth only — Google / Microsoft)
- */
 export async function requireAuth(
     req: Request,
     res: ExpressResponse,
     next: NextFunction
 ): Promise<void> {
     const token = extractBearerToken(req);
-
     if (!token) {
         res.status(401).json({
             error: 'Authentication required',
@@ -400,15 +370,12 @@ export async function requireAuth(
 
     try {
         const claims = await verifyAuth0Token(token);
-        // Augment claims with roles
-        const claimsTyped = claims as Auth0Claims;
-        claimsTyped.roles = extractRoles(claimsTyped);
-        (req as AuthenticatedRequest).user = claimsTyped;
+        claims.roles = extractRoles(claims);
+        (req as AuthenticatedRequest).user = claims;
         next();
     } catch (error) {
         const message = error instanceof Error ? error.message : 'Invalid token';
         if (error instanceof Auth0UnavailableError) {
-            logger.warn('[AUTH] Auth0 unreachable during token verification', { message });
             res.status(503).json({
                 error: 'Auth service temporarily unavailable',
                 message: 'Could not reach Auth0 to verify the token. Please retry.',
@@ -416,44 +383,29 @@ export async function requireAuth(
             return;
         }
         if (error instanceof DatabaseUnavailableError || isDatabaseUnavailableError(error)) {
-            logger.warn('[AUTH] Database unreachable during token verification', { message });
             res.status(503).json({
                 error: 'Service temporarily unavailable',
                 message: 'Could not reach the user database. Please retry.',
             });
             return;
         }
-        res.status(401).json({
-            error: 'Invalid token',
-            message,
-        });
+        res.status(401).json({ error: 'Invalid token', message });
     }
 }
 
-
-// ============================================================================
-// AUTHENTICATION ROUTES (from routes/auth.ts)
-// ============================================================================
-
-// Standardized error response functions
 function sendUserNotFound(res: Response, message?: string) {
     res.status(404).json({
         error: 'User not found',
-        message: message || 'User not found'
+        message: message || 'User not found',
     });
 }
 
 function sendConnectionNotFound(res: Response, provider: string) {
-    res.status(404).json({ 
-        error: `Connection for ${provider} not found or missing access token` 
+    res.status(404).json({
+        error: `Connection for ${provider} not found or missing access token`,
     });
 }
 
-/**
- * Resolve provider aliases for OneDrive/Microsoft.
- * The account may be stored under any of these provider names depending
- * on the original auth flow (direct OAuth vs Auth0 sync).
- */
 export function getProviderAliases(provider: string): string[] {
     if (['onedrive', 'microsoft', 'windowslive', 'waad'].includes(provider)) {
         return ['onedrive', 'microsoft', 'windowslive', 'waad'];
@@ -464,20 +416,26 @@ export function getProviderAliases(provider: string): string[] {
     return [provider];
 }
 
-// Create router
 export const authRouter = Router();
-
-// Initialize OAuth state service
 export const oauthStateService = new OAuthStateService();
 
-/**
- * POST /auth/login
- * Verify Auth0 token, sync user to DB, and return profile
- */
+async function validateOAuthState(state: unknown, provider: string): Promise<string> {
+    if (typeof state !== 'string' || !state) {
+        throw new Error(`Missing OAuth state for ${provider}`);
+    }
+    const storedState = await oauthStateService.validateState(state);
+    if (!storedState
+        || !storedState.codeVerifier
+        || (storedState.provider !== provider
+            && !(provider === 'microsoft' && storedState.provider === 'onedrive')
+            && !(provider === 'onedrive' && storedState.provider === 'microsoft'))) {
+        throw new Error(`Invalid OAuth state for ${provider}`);
+    }
+    return storedState.codeVerifier;
+}
+
 authRouter.post('/login', async (req: Request, res: Response) => {
     try {
-
-        // Extract Auth0 token using middleware function
         const auth0Token = extractBearerToken(req);
         if (!auth0Token) {
             res.status(401).json({
@@ -487,84 +445,81 @@ authRouter.post('/login', async (req: Request, res: Response) => {
             return;
         }
 
-        // Verify Auth0 token
-        let claims;
+        let claims: Auth0Claims;
         try {
             claims = await verifyAuth0Token(auth0Token);
         } catch (error) {
             const message = error instanceof Error ? error.message : 'Unknown error';
             if (error instanceof Auth0UnavailableError) {
-                logger.error('[AUTH-LOGIN] Auth0 unreachable during login', { message });
                 res.status(503).json({
                     error: 'Auth service temporarily unavailable',
                     message: 'Could not reach Auth0 to verify the token. Please retry.',
                 });
                 return;
             }
-            logger.warn('[AUTH-LOGIN] Auth0 token verification failed', { message });
-            res.status(401).json({
-                error: 'Invalid Auth0 token',
-                message,
-            });
+            res.status(401).json({ error: 'Invalid Auth0 token', message });
             return;
         }
 
-        // Fetch user profile from Auth0 /userinfo endpoint
         let userInfo: Record<string, unknown> = {};
         try {
             const userInfoRes = await fetch(`https://${config.auth0.domain}/userinfo`, {
-                headers: { 'Authorization': `Bearer ${auth0Token}` }
+                headers: { Authorization: `Bearer ${auth0Token}` },
             });
             if (userInfoRes.ok) {
-                userInfo = await userInfoRes.json();
+                userInfo = await userInfoRes.json() as Record<string, unknown>;
             }
 
-            // Fetch from Auth0 Management API to get IdP access tokens for direct Google/Microsoft queries
             try {
                 const mgmtClient = Auth0ManagementClient.getInstance();
                 const fullProfile = await mgmtClient.getUserProfile(claims.sub);
+                userInfo = { ...userInfo, ...fullProfile };
 
-                userInfo = { ...userInfo, ...(fullProfile as Record<string, unknown>) };
-
-                // Directly query Google or Microsoft APIs for the full name if access token is available
-                const identities: Array<Record<string, unknown>> = Array.isArray((fullProfile as Record<string, unknown>).identities)
-                    ? ((fullProfile as Record<string, unknown>).identities as Array<Record<string, unknown>>)
+                const identities = Array.isArray(fullProfile.identities)
+                    ? fullProfile.identities as Array<Record<string, unknown>>
                     : [];
                 for (const identity of identities) {
-                    const provider = String(identity['provider'] ?? '');
-                    const accessToken = typeof identity['access_token'] === 'string' ? identity['access_token'] as string : '';
+                    const provider = String(identity.provider ?? '');
+                    const accessToken = typeof identity.access_token === 'string'
+                        ? identity.access_token
+                        : '';
                     if (provider === 'google-oauth2' && accessToken) {
                         const googleRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
-                            headers: { Authorization: `Bearer ${accessToken}` }
+                            headers: { Authorization: `Bearer ${accessToken}` },
                         });
                         if (googleRes.ok) {
                             const googleUser = await googleRes.json() as Record<string, unknown>;
-                            userInfo['name'] = (typeof googleUser['name'] === 'string' ? googleUser['name'] as string : userInfo['name']);
-                            userInfo['picture'] = (typeof googleUser['picture'] === 'string' ? googleUser['picture'] as string : userInfo['picture']);
+                            if (typeof googleUser.name === 'string') userInfo.name = googleUser.name;
+                            if (typeof googleUser.picture === 'string') userInfo.picture = googleUser.picture;
                         }
                     } else if (provider === 'windowslive' && accessToken) {
                         const msRes = await fetch('https://graph.microsoft.com/v1.0/me', {
-                            headers: { Authorization: `Bearer ${accessToken}` }
+                            headers: { Authorization: `Bearer ${accessToken}` },
                         });
                         if (msRes.ok) {
                             const msUser = await msRes.json() as Record<string, unknown>;
-                            userInfo['name'] = (typeof msUser['displayName'] === 'string' ? msUser['displayName'] as string : userInfo['name']);
+                            if (typeof msUser.displayName === 'string') {
+                                userInfo.name = msUser.displayName;
+                            }
                         }
                     }
                 }
             } catch (mgmtError) {
                 logger.warn('[AUTH-LOGIN] Failed to fetch full Auth0 profile', { error: mgmtError });
             }
-
-            // (provider extraction removed — not used)
-
         } catch (error) {
             logger.warn('[AUTH-LOGIN] Failed to fetch user info from Auth0', { error });
         }
 
-        const email = typeof userInfo['email'] === 'string' ? userInfo['email'] as string : (typeof claims.email === 'string' ? claims.email : '');
-        const name = typeof userInfo['name'] === 'string' ? userInfo['name'] as string : (typeof claims.name === 'string' ? claims.name : undefined);
-        const picture = typeof userInfo['picture'] === 'string' ? userInfo['picture'] as string : (typeof claims.picture === 'string' ? claims.picture : undefined);
+        const email = typeof userInfo.email === 'string'
+            ? userInfo.email
+            : (typeof claims.email === 'string' ? claims.email : '');
+        const name = typeof userInfo.name === 'string'
+            ? userInfo.name
+            : (typeof claims.name === 'string' ? claims.name : undefined);
+        const picture = typeof userInfo.picture === 'string'
+            ? userInfo.picture
+            : (typeof claims.picture === 'string' ? claims.picture : undefined);
 
         const user = await findOrCreateByAuth0({
             auth0Sub: claims.sub,
@@ -574,23 +529,16 @@ authRouter.post('/login', async (req: Request, res: Response) => {
             roles: extractRoles(claims),
         });
 
-        const response: AuthExchangeResponse = {
-            user: toProfile(user),
-        };
-
-        res.json(response);
-
+        res.json({ user: toProfile(user) } satisfies AuthExchangeResponse);
     } catch (error) {
-        const errObj = error instanceof Error ? { message: error.message, stack: error.stack, name: error.name } : error;
         if (error instanceof DatabaseUnavailableError || isDatabaseUnavailableError(error)) {
-            logger.error('[AUTH-LOGIN] Database unavailable during login', { error: errObj });
             res.status(503).json({
                 error: 'Service temporarily unavailable',
                 message: 'Could not reach the user database. Please retry.',
             });
             return;
         }
-        logger.error('[AUTH-LOGIN] Login error', { error: errObj });
+        logger.error('[AUTH-LOGIN] Login error', { error });
         res.status(500).json({
             error: 'Internal server error',
             message: 'An unexpected error occurred while syncing your account.',
@@ -598,25 +546,15 @@ authRouter.post('/login', async (req: Request, res: Response) => {
     }
 });
 
-/**
- * GET /auth/me
- * Get current authenticated user
- */
 authRouter.get('/me', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     try {
         const claims = req.user as Auth0Claims;
-
         const user = await resolveUserFromClaims(claims);
-
         if (!user) {
             sendUserNotFound(res, 'No account found for this email. Please sign up or call /auth/login first.');
             return;
         }
-
-        res.json({
-            user: toProfile(user),
-        });
-
+        res.json({ user: toProfile(user) });
     } catch (error) {
         logger.error('[AUTH-ME] Get user error', { error });
         if (error instanceof DatabaseUnavailableError || isDatabaseUnavailableError(error)) {
@@ -626,51 +564,29 @@ authRouter.get('/me', requireAuth, async (req: AuthenticatedRequest, res: Respon
             });
             return;
         }
-        res.status(500).json({
-            error: 'Internal server error',
-        });
+        res.status(500).json({ error: 'Internal server error' });
     }
 });
 
-/**
- * POST /auth/verify
- * Verify token without syncing user
- */
 authRouter.post('/verify', async (req: Request, res: Response) => {
     try {
         const token = req.body?.token || extractBearerToken(req);
-
         if (!token) {
-            res.status(400).json({
-                error: 'Missing token',
-            });
+            res.status(400).json({ error: 'Missing token' });
             return;
         }
-
         const claims = await verifyAuth0Token(token);
-
-        const response: TokenVerifyResponse = {
-            valid: true,
-            claims: claims,
-        };
-
-        res.json(response);
-
+        res.json({ valid: true, claims } satisfies TokenVerifyResponse);
     } catch (error) {
         const message = error instanceof Error ? error.message : 'Invalid token';
         if (error instanceof Auth0UnavailableError) {
-            logger.warn('[AUTH-VERIFY] Auth0 unreachable during verification', { message });
             res.status(503).json({
                 error: 'Auth service temporarily unavailable',
                 message: 'Could not reach Auth0 to verify the token. Please retry.',
             });
             return;
         }
-        const response: TokenVerifyResponse = {
-            valid: false,
-            error: message,
-        };
-        res.json(response);
+        res.json({ valid: false, error: message } satisfies TokenVerifyResponse);
     }
 });
 
@@ -730,7 +646,7 @@ authRouter.post('/validate-api-key', async (req: Request, res: Response) => {
             return;
         }
         res.status(401).json({ error: 'Invalid API key' });
-    } catch (error) {
+    } catch {
         res.status(500).json({ error: 'Internal error' });
     }
 });
@@ -740,7 +656,7 @@ authRouter.post('/validate-api-key', async (req: Request, res: Response) => {
  * Internal endpoint for fetching connected-provider tokens, called by
  * data-plane services with the internal API key (x-api-key). Returns the
  * (refreshed) access token plus the stored refresh token for a user's
- * provider connection. No user JWT is involved — protect the key.
+ * provider connection. No user JWT is involved - protect the key.
  */
 authRouter.post('/internal/tokens', async (req: Request, res: Response) => {
     try {
@@ -1334,10 +1250,9 @@ authRouter.post('/oauth/exchange', requireAuth, async (req: AuthenticatedRequest
 
             let codeVerifier: string | undefined;
             if (req.body.state) {
-                const storedState = await oauthStateService.validateState(req.body.state);
-                if (storedState && storedState.codeVerifier) {
-                    codeVerifier = storedState.codeVerifier;
-                }
+                codeVerifier = await validateOAuthState(req.body.state, provider);
+            } else {
+                throw new Error(`Missing OAuth state for ${provider}`);
             }
 
             const bodyParams = new URLSearchParams({
@@ -1413,6 +1328,7 @@ authRouter.post('/oauth/exchange', requireAuth, async (req: AuthenticatedRequest
                     expires_at: tokenData.expires_in ? Math.floor(Date.now() / 1000) + tokenData.expires_in : null,
                 }
             });
+            await oauthStateService.consumeState(req.body.state);
 
             res.json({ success: true, message: 'Microsoft connected successfully' });
 
@@ -1428,10 +1344,9 @@ authRouter.post('/oauth/exchange', requireAuth, async (req: AuthenticatedRequest
 
             let codeVerifier: string | undefined;
             if (req.body.state) {
-                const storedState = await oauthStateService.validateState(req.body.state);
-                if (storedState && storedState.codeVerifier) {
-                    codeVerifier = storedState.codeVerifier;
-                }
+                codeVerifier = await validateOAuthState(req.body.state, provider);
+            } else {
+                throw new Error(`Missing OAuth state for ${provider}`);
             }
 
             const bodyParams = new URLSearchParams({
@@ -1513,6 +1428,7 @@ authRouter.post('/oauth/exchange', requireAuth, async (req: AuthenticatedRequest
                     expires_at: tokenData.expires_in ? Math.floor(Date.now() / 1000) + tokenData.expires_in : null,
                 }
             });
+            await oauthStateService.consumeState(req.body.state);
 
             res.json({ success: true, message: 'Dropbox connected successfully' });
 
@@ -1556,6 +1472,12 @@ authRouter.post('/oauth/exchange', requireAuth, async (req: AuthenticatedRequest
             res.status(400).json({ error: `Unsupported provider: ${provider}` });
         }
     } catch (error) {
+        if (error instanceof Error
+            && (error.message.startsWith('Missing OAuth state')
+                || error.message.startsWith('Invalid OAuth state'))) {
+            res.status(400).json({ error: error.message });
+            return;
+        }
         logger.error('[AUTH-OAUTH-EXCHANGE] Error', { error });
         res.status(500).json({ error: 'Internal server error' });
     }
@@ -1713,8 +1635,15 @@ authRouter.post('/connections/sync', requireAuth, async (req: AuthenticatedReque
     }
 });
 
-export async function refreshTokenIfNeeded(account: any, provider: string): Promise<string> {
-    let finalAccessToken = account.access_token;
+interface RefreshableAccount {
+    id: string;
+    access_token: string | null;
+    refresh_token: string | null;
+    expires_at: number | null;
+}
+
+export async function refreshTokenIfNeeded(account: RefreshableAccount, provider: string): Promise<string> {
+    let finalAccessToken = account.access_token || '';
     
     let needsRefresh = false;
     if (!account.access_token && account.refresh_token) {
@@ -1732,7 +1661,7 @@ export async function refreshTokenIfNeeded(account: any, provider: string): Prom
                 if (testRes.status === 401) {
                     needsRefresh = true;
                 }
-            } catch (e) {
+            } catch {
                 // Ignore network errors here, let the actual request fail if so
             }
         }
@@ -1748,7 +1677,7 @@ export async function refreshTokenIfNeeded(account: any, provider: string): Prom
                 if (testRes.status === 401) {
                     needsRefresh = true;
                 }
-            } catch (e) {
+            } catch {
                 // Ignore network errors here, let the actual request fail if so
             }
         }
@@ -1771,7 +1700,7 @@ export async function refreshTokenIfNeeded(account: any, provider: string): Prom
                     })
                 });
             } else if (provider === 'microsoft' || provider === 'onedrive' || provider === 'windowslive' || provider === 'waad') {
-                // Use 'common' to match the authorization flow — supports both personal and work accounts
+                // Use 'common' to match the authorization flow - supports both personal and work accounts
                 const tenantId = config.microsoft.tenantId || 'common';
                 const clientId = config.microsoft.clientId || '';
                 const clientSecret = config.microsoft.clientSecret || '';
@@ -1828,7 +1757,7 @@ export async function refreshTokenIfNeeded(account: any, provider: string): Prom
                     logger.info('[TOKEN-REFRESH] Successfully refreshed token', { provider, accountId: account.id });
                 } else {
                     logger.error(`[TOKEN-REFRESH] ${provider} token refresh failed`, { error: tokenData.error, description: tokenData.error_description });
-                    // Only clear the access_token — preserve refresh_token so we can retry.
+                    // Only clear the access_token - preserve refresh_token so we can retry.
                     // Microsoft refresh tokens are valid for up to 90 days;
                     // the failure might be transient (network, rate limit, etc.).
                     await prisma.account.update({
@@ -1896,3 +1825,4 @@ authRouter.get('/connections/:provider/token', requireAuth, async (req: Authenti
 });
 
 export default authRouter;
+

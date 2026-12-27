@@ -177,11 +177,14 @@ export function toProfile(user: User): UserProfile {
         name: user.name,
         picture: user.picture,
         roles: user.roles || ['user'],
+        role: (user.roles && user.roles[0]) || 'user',
         createdAt: createdAtStr,
+        created_at: createdAtStr,
         onboardingCompleted: Boolean(user.onboardingCompleted),
         userIntent: user.userIntent || null,
         dashboardPreset: user.dashboardPreset || null,
         subscriptionTier: user.subscriptionTier || 'free',
+        subscription_tier: user.subscriptionTier || 'free',
         subscriptionStatus: user.subscriptionStatus || 'active',
     };
 }
@@ -204,7 +207,7 @@ export async function deleteUserAccount(userId: string): Promise<void> {
 
     // Second, delete the user from PostgreSQL.
     // Due to the 'onDelete: Cascade' rules in schema.prisma, this will also wipe:
-    // Workspaces, Preferences, Sessions, ApiKeys, Accounts, etc.
+    // Workspaces, Preferences, Sessions, Accounts, etc.
     try {
         await prisma.user.delete({
             where: { id: userId }

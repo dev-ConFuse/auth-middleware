@@ -71,6 +71,8 @@ export async function getUserSubscriptionDetails(userId: string) {
             monthlyRequestCount: true,
             monthlyRequestResetAt: true,
             storageUsedBytes: true,
+            reposCount: true,
+            docsCount: true,
         },
     });
 
@@ -79,24 +81,9 @@ export async function getUserSubscriptionDetails(userId: string) {
     const tier = user.subscriptionTier || 'free';
     const tierConfig = TIER_CONFIGS[tier] || TIER_CONFIGS.free;
 
-    // Get or create billing usage record
-    let billingUsage = await prisma.billingUsage.findUnique({
-        where: { userId },
-    });
-
-    if (!billingUsage) {
-        billingUsage = await prisma.billingUsage.create({
-            data: {
-                userId,
-                subscriptionTier: tier,
-                reposCount: 0,
-                docsCount: 0,
-            },
-        });
-    }
-
-    const repoCount = billingUsage.reposCount;
-    const docCount = billingUsage.docsCount;
+    // Repo/doc counts are stored on the users table directly
+    const repoCount = user.reposCount;
+    const docCount = user.docsCount;
 
     return {
         user: {
@@ -147,52 +134,38 @@ export async function getCustomerPortalUrl(userId: string): Promise<{ portalUrl:
  * Update repository count for user
  */
 export async function updateRepoCount(userId: string, delta: number): Promise<void> {
-    const billingUsage = await prisma.billingUsage.findUnique({
-        where: { userId },
+    const user = await prisma.user.findUnique({
+        where: { id: userId },
+        select: { reposCount: true },
     });
 
-    if (billingUsage) {
-        await prisma.billingUsage.update({
-            where: { userId },
-            data: {
-                reposCount: Math.max(0, billingUsage.reposCount + delta),
-            },
-        });
-    } else {
-        await prisma.billingUsage.create({
-            data: {
-                userId,
-                reposCount: Math.max(0, delta),
-                docsCount: 0,
-            },
-        });
-    }
+    if (!user) throw new Error('User not found');
+
+    await prisma.user.update({
+        where: { id: userId },
+        data: {
+            reposCount: Math.max(0, user.reposCount + delta),
+        },
+    });
 }
 
 /**
  * Update document count for user
  */
 export async function updateDocCount(userId: string, delta: number): Promise<void> {
-    const billingUsage = await prisma.billingUsage.findUnique({
-        where: { userId },
+    const user = await prisma.user.findUnique({
+        where: { id: userId },
+        select: { docsCount: true },
     });
 
-    if (billingUsage) {
-        await prisma.billingUsage.update({
-            where: { userId },
-            data: {
-                docsCount: Math.max(0, billingUsage.docsCount + delta),
-            },
-        });
-    } else {
-        await prisma.billingUsage.create({
-            data: {
-                userId,
-                reposCount: 0,
-                docsCount: Math.max(0, delta),
-            },
-        });
-    }
+    if (!user) throw new Error('User not found');
+
+    await prisma.user.update({
+        where: { id: userId },
+        data: {
+            docsCount: Math.max(0, user.docsCount + delta),
+        },
+    });
 }
 
 /**
@@ -233,11 +206,12 @@ export async function checkRepoLimit(userId: string): Promise<{ allowed: boolean
         return { allowed: true, currentCount: 0, maxRepos: null };
     }
 
-    const billingUsage = await prisma.billingUsage.findUnique({
-        where: { userId },
+    const userWithCount = await prisma.user.findUnique({
+        where: { id: userId },
+        select: { reposCount: true },
     });
 
-    const currentCount = billingUsage?.reposCount || 0;
+    const currentCount = userWithCount?.reposCount || 0;
 
     return {
         allowed: currentCount < tierConfig.maxRepos,
@@ -262,11 +236,12 @@ export async function checkDocLimit(userId: string): Promise<{ allowed: boolean;
         return { allowed: true, currentCount: 0, maxDocs: null };
     }
 
-    const billingUsage = await prisma.billingUsage.findUnique({
-        where: { userId },
+    const userWithCount = await prisma.user.findUnique({
+        where: { id: userId },
+        select: { docsCount: true },
     });
 
-    const currentCount = billingUsage?.docsCount || 0;
+    const currentCount = userWithCount?.docsCount || 0;
 
     return {
         allowed: currentCount < tierConfig.maxDocs,

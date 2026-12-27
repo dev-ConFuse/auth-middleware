@@ -18,8 +18,47 @@
 
 import { Router, type Request, type Response } from 'express';
 import type { Response as ExpressResponse, NextFunction } from 'express';
-import { createRemoteJWKSet, jwtVerify } from 'jose';
-import { randomBytes, createHash } from 'crypto';
+import { createRemoteJWKSet, jwtVerify, SignJWT, decodeProtectedHeader } from 'jose';
+import { randomBytes, randomUUID, createHash, scrypt, timingSafeEqual } from 'crypto';
+import { promisify } from 'util';
+
+const scryptAsync = promisify(scrypt);
+const LOCAL_JWT_ISSUER = 'confuse-auth';
+const LOCAL_TOKEN_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours
+
+async function hashPassword(password: string): Promise<string> {
+    const salt = randomBytes(16).toString('hex');
+    const derived = (await scryptAsync(password, salt, 64)) as Buffer;
+    return 'scrypt$' + salt + '$' + derived.toString('hex');
+}
+
+async function verifyPassword(password: string, storedHash: string): Promise<boolean> {
+    const parts = storedHash.split('$');
+    if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
+    const [, salt, keyHex] = parts;
+    const keyBuf = Buffer.from(keyHex, 'hex');
+    const derived = (await scryptAsync(password, salt, keyBuf.length)) as Buffer;
+    if (derived.length !== keyBuf.length) return false;
+    return timingSafeEqual(derived, keyBuf);
+}
+
+async function signLocalToken(user: { id: string; auth0Sub: string; email: string; name: string | null; roles: string[] }): Promise<{ token: string; expiresAt: string }> {
+    const secret = new TextEncoder().encode(config.jwtSecret);
+    const expiresAtDate = new Date(Date.now() + LOCAL_TOKEN_TTL_MS);
+    const token = await new SignJWT({
+        sub: user.auth0Sub,
+        email: user.email,
+        name: user.name ?? undefined,
+        roles: user.roles ?? ['user'],
+    })
+        .setProtectedHeader({ alg: 'HS256' })
+        .setIssuer(LOCAL_JWT_ISSUER)
+        .setAudience(config.auth0.audience)
+        .setIssuedAt()
+        .setExpirationTime(expiresAtDate)
+        .sign(secret);
+    return { token, expiresAt: expiresAtDate.toISOString() };
+}
 
 import { logger } from './utils/logger.js';
 import { config } from './config.js';
@@ -209,6 +248,46 @@ export async function verifyAuth0Token(token: string): Promise<Auth0Claims> {
             email: cached.email,
             roles: cached.roles,
         } as Auth0Claims;
+    }
+
+    // Local email/password session JWTs are signed with HS256 using config.jwtSecret
+    let tokenAlg: string | undefined;
+    try {
+        tokenAlg = decodeProtectedHeader(token).alg;
+    } catch {
+        throw new Error('Invalid token: malformed JWT header');
+    }
+
+    if (tokenAlg === 'HS256') {
+        try {
+            const secret = new TextEncoder().encode(config.jwtSecret);
+            const { payload } = await jwtVerify(token, secret, {
+                issuer: LOCAL_JWT_ISSUER,
+                audience: config.auth0.audience,
+            });
+            const localClaims = payload as Auth0Claims;
+            if (!localClaims.sub || typeof localClaims.sub !== 'string' || !localClaims.sub.trim()) {
+                throw new Error('Invalid token: missing subject claim');
+            }
+            localClaims.sub = localClaims.sub.trim();
+            try {
+                await tokenCache.setToken(tokenHash, {
+                    userId: localClaims.sub,
+                    email: localClaims.email || '',
+                    roles: extractRoles(localClaims),
+                    validatedAt: Date.now(),
+                    expiresAt: Date.now() + (config.tokenCacheTtlSeconds * 1000),
+                });
+            } catch (cacheError) {
+                logger.warn('[AUTH] Token cache write failed', {
+                    message: cacheError instanceof Error ? cacheError.message : String(cacheError),
+                });
+            }
+            return localClaims;
+        } catch (error) {
+            const message = error instanceof Error ? error.message : 'Unknown error';
+            throw new Error('Invalid token: ' + message);
+        }
     }
 
     const jwks = getJWKS();
@@ -434,13 +513,123 @@ async function validateOAuthState(state: unknown, provider: string): Promise<str
     return storedState.codeVerifier;
 }
 
+authRouter.post('/register', async (req: Request, res: Response) => {
+    try {
+        const rawEmail = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+        const rawPassword = typeof req.body?.password === 'string' ? req.body.password : '';
+        const rawName = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+
+        if (!rawEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail)) {
+            res.status(400).json({ error: 'A valid email address is required' });
+            return;
+        }
+        if (!rawPassword || rawPassword.length < 8) {
+            res.status(400).json({ error: 'Password must be at least 8 characters long' });
+            return;
+        }
+        if (!rawName) {
+            res.status(400).json({ error: 'Name is required' });
+            return;
+        }
+
+        const existing = await prisma.user.findUnique({ where: { email: rawEmail } });
+        if (existing) {
+            res.status(409).json({ error: 'User with this email already exists' });
+            return;
+        }
+
+        const hashedPassword = await hashPassword(rawPassword);
+        const user = await prisma.user.create({
+            data: {
+                auth0Sub: 'local|' + randomUUID(),
+                email: rawEmail,
+                name: rawName,
+                password: hashedPassword,
+                roles: ['user'],
+                lastLoginAt: new Date(),
+            },
+        });
+
+        try {
+            await prisma.userPreference.create({
+                data: { userId: user.id },
+            });
+        } catch (prefError) {
+            logger.warn('[AUTH-REGISTER] Failed to create default preferences', { error: prefError });
+        }
+
+        const { token, expiresAt } = await signLocalToken(user);
+        res.status(201).json({
+            success: true,
+            data: {
+                user: toProfile(user),
+                token,
+                expires_at: expiresAt,
+            },
+        });
+    } catch (error) {
+        if (error instanceof DatabaseUnavailableError || isDatabaseUnavailableError(error)) {
+            res.status(503).json({
+                error: 'Service temporarily unavailable',
+                message: 'Could not reach the user database. Please retry.',
+            });
+            return;
+        }
+        logger.error('[AUTH-REGISTER] Registration error', { error });
+        res.status(500).json({
+            error: 'Internal server error',
+            message: 'An unexpected error occurred while creating your account.',
+        });
+    }
+});
+
 authRouter.post('/login', async (req: Request, res: Response) => {
     try {
         const auth0Token = extractBearerToken(req);
+
+        // Email / password login when no Bearer token is provided
+        if (!auth0Token && (req.body?.email || req.body?.password)) {
+            const rawEmail = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+            const rawPassword = typeof req.body?.password === 'string' ? req.body.password : '';
+
+            if (!rawEmail || !rawPassword) {
+                res.status(400).json({ error: 'Email and password are required' });
+                return;
+            }
+
+            const user = await prisma.user.findUnique({ where: { email: rawEmail } });
+            if (!user || !user.password) {
+                res.status(401).json({ error: 'Invalid email or password' });
+                return;
+            }
+
+            const valid = await verifyPassword(rawPassword, user.password);
+            if (!valid) {
+                res.status(401).json({ error: 'Invalid email or password' });
+                return;
+            }
+
+            const updatedUser = await prisma.user.update({
+                where: { id: user.id },
+                data: { lastLoginAt: new Date() },
+            });
+
+            const { token, expiresAt } = await signLocalToken(updatedUser);
+            res.json({
+                success: true,
+                data: {
+                    user: toProfile(updatedUser),
+                    token,
+                    expires_at: expiresAt,
+                },
+            });
+            return;
+        }
+
         if (!auth0Token) {
             res.status(401).json({
                 error: 'Missing or invalid Authorization header',
-                message: "Expected 'Authorization: Bearer <auth0_access_token>'",
+                message: "Expected 'Authorization: Bearer <auth0_access_token>' or email/password credentials",
             });
             return;
         }

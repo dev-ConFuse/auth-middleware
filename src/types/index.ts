@@ -49,7 +49,10 @@ export interface UserProfile {
      * casing when the profile contract is next revisited.
      */
     subscriptionTier: string;
+    subscription_tier?: string;
     subscriptionStatus?: string | null;
+    role?: string;
+    created_at?: string;
 }
 
 

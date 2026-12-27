@@ -93,8 +93,8 @@ const validateToken = async (call: any, callback: any) => {
 };
 
 /**
- * ValidateApiKey — accept either the internal service key (mapped to a
- * synthetic service user) or a user API key from the database.
+ * ValidateApiKey — validates the internal service API key from env var.
+ * User API keys are not supported (no creation flow exists).
  */
 const validateApiKey = async (call: any, callback: any) => {
     const { api_key } = call.request;
@@ -104,45 +104,17 @@ const validateApiKey = async (call: any, callback: any) => {
     }
 
     try {
-        if (api_key === config.internalApiKey) {
-            return callback(null, {
-                valid: true,
-                user_id: 'internal-service-user',
-                email: 'internal@confuse.dev',
-                roles: ['service'],
-                key_id: 'internal-key',
-                subscription_tier: 'enterprise',
-            });
+        if (api_key !== config.internalApiKey) {
+            return callback(null, { valid: false, error: 'Invalid API key' });
         }
-
-        // Check user API key validation against database (prisma.apiKey) if applicable
-        try {
-            const keyRecord = await prisma.apiKey.findFirst({
-                where: {
-                    OR: [
-                        { keyHash: api_key },
-                        { keyPrefix: api_key.substring(0, 8) }
-                    ],
-                    revokedAt: null
-                },
-                include: { user: true }
-            });
-
-            if (keyRecord && keyRecord.user) {
-                return callback(null, {
-                    valid: true,
-                    user_id: keyRecord.userId,
-                    email: keyRecord.user.email,
-                    roles: keyRecord.user.roles || ['user'],
-                    key_id: keyRecord.id,
-                    subscription_tier: keyRecord.user.subscriptionTier || 'free',
-                });
-            }
-        } catch (dbErr: any) {
-            logger.warn(`[gRPC] DB API key lookup failed: ${dbErr.message}`);
-        }
-        
-        callback(null, { valid: false, error: 'Invalid API key' });
+        return callback(null, {
+            valid: true,
+            user_id: 'internal-service-user',
+            email: 'internal@confuse.dev',
+            roles: ['service'],
+            key_id: 'internal-key',
+            subscription_tier: 'enterprise',
+        });
     } catch (error: any) {
         logger.error(`[gRPC] API key validation failed: ${error.message}`);
         callback(null, { valid: false, error: 'Internal server error' });
